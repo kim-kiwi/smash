@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+	* {
+		padding: 0;
+		margin: 0;
+	}
+	canvas {
+		background: black;
+		position: relative;
+		display: block;
+	}
+	div {
+		display: flex;
+		width: 100vw;
+		height: 100vh;
+		margin: 0;
+		padding: 0;
+		justify-content: center;
+		align-items: center;
+	}
+	.game { position: relative; font: bold 16px system-ui, sans-serif; color: white; }
+	#score, #health { position: absolute; top: 12px; z-index: 1; pointer-events: none; }
+	#score { left: 50%; transform: translateX(-50%); }
+	#health { right: 12px; }
+	#hit-flash {
+		position: absolute;
+		inset: 0;
+		background: #ff2020;
+		opacity: 0;
+		pointer-events: none;
+	}
+	#game-over {
+		position: absolute;
+		inset: 0;
+		z-index: 2;
+		display: grid;
+		place-content: center;
+		gap: 12px;
+		text-align: center;
+		background: #000b;
+	}
+	#game-over[hidden] { display: none; }
+	#restart { padding: 8px 16px; cursor: pointer; }
+</style>
+<div>
+	<section class="game">
+		<canvas id="canv" width="512" height="512"></canvas>
+		<span id="hit-flash" aria-hidden="true"></span>
+		<span id="score">점수 0</span>
+		<span id="health">체력 5 / 5</span>
+		<section id="game-over" hidden>
+			<strong>Game Over</strong>
+			<button id="restart" type="button">다시하기</button>
+		</section>
+	</section>
+</div>
+<script>
+	const canvas = document.getElementById("canv");
+	const ctx = canvas.getContext("2d");
+	const score_label = document.getElementById("score");
+	const health_label = document.getElementById("health");
+	const hit_flash = document.getElementById("hit-flash");
+	const game_over = document.getElementById("game-over");
+	const restart_button = document.getElementById("restart");
+	restart_button.onclick = () => location.reload();
+	const max_health = 5;
+	let health = max_health;
+	let score = 0;
+	let hit_flash_animation;
+	let hit_shake_animation;
+
+	function show_player_hit() {
+		hit_flash_animation?.cancel();
+		hit_flash_animation = hit_flash.animate([{opacity:0.38}, {opacity:0}], {duration:240, easing:"ease-out"});
+		hit_shake_animation?.cancel();
+		if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			hit_shake_animation = canvas.animate([
+				{transform:"translate(9px, -5px)"},
+				{transform:"translate(-7px, 4px)"},
+				{transform:"translate(5px, -2px)"},
+				{transform:"translate(-3px, 1px)"},
+				{transform:"translate(0, 0)"}
+			], {duration:170});
+		}
+	}
+
+	const mouse_half = 5;
+	const canvas_axes = [{x:1,y:0}, {x:0,y:1}];
+	const mouse = {x:mouse_half,y:mouse_half,vx:0,vy:0,half:mouse_half,extent:mouse_half,axes:canvas_axes};
+	const mouse_target = {x:mouse.x,y:mouse.y};
+	const mouse_spring = 8;
+	const mouse_damping = 3.6;
+	const max_physics_step = 0.125;
+	const impact_effect_min_speed = 8;
+	const mouse_inverse_mass = 1;
+	document.onmousemove = (e) => {
+		const rect = canvas.getBoundingClientRect();
+		mouse_target.x = Math.max(mouse_half, Math.min(e.clientX-rect.left, canvas.width-mouse_half));
+		mouse_target.y = Math.max(mouse_half, Math.min(e.clientY-rect.top, canvas.height-mouse_half));
+	};
+
+	// canvas.addEventListener('click', () => {
+	// 	canvas.requestPointerLock?.();
+	// });
+
+	const debrises = [];
+	const bullets = [];
+	const bullet_radius = 4;
+	const bullet_speed = 5;
+
+	const dude_half = 25;
+	const dude_radius = Math.SQRT2 * dude_half;
+	const wall_restitution = 0.5;
+	const dude_restitution = 0.5;
+	const dude_damage_limit = 500;
+	// Moment of inertia of a square with unit mass.
+	const dude_inertia = (2 * dude_half) ** 2 / 6;
+	const dudes = [];
+
+	function create_dude({x, y, vx = 0, vy = 0, angle = 0, angular_velocity = 0}) {
+		return {
+			x,y,vx,vy,angle,angular_velocity,
+			half:dude_half,axes:canvas_axes,extent:dude_half,damage:0,collided:false,impact:null,
+			next_shot:performance.now()
+		};
+	}
+
+	let spawn_speed = 1;
+	let spawn_timer;
+	const spawn_dude = ()=>{
+		dudes.push(create_dude({x:Math.random()*512,y:Math.random()*512}));
+		clearInterval(spawn_timer);
+		spawn_timer = setInterval(spawn_dude, 3000/spawn_speed);
+		spawn_speed += 0.01;
+	};
+	spawn_dude();
+
+	function shoot_bullets(tick) {
+		for (const dude of dudes) {
+			if (tick < dude.next_shot) continue;
+			const dx = mouse.x - dude.x;
+			const dy = mouse.y - dude.y;
+			const distance = Math.hypot(dx, dy);
+			if (distance === 0) continue;
+			bullets.push({x:dude.x,y:dude.y,vx:dx/distance*bullet_speed,vy:dy/distance*bullet_speed});
+			dude.next_shot = tick + 2100;
+		}
+	}
+
+	function move_bullets(step) {
+		for (let i = bullets.length - 1; i >= 0; --i) {
+			const bullet = bullets[i];
+			bullet.x += bullet.vx * step;
+			bullet.y += bullet.vy * step;
+			const dx = Math.max(Math.abs(bullet.x - mouse.x) - mouse_half, 0);
+			const dy = Math.max(Math.abs(bullet.y - mouse.y) - mouse_half, 0);
+			if (dx*dx + dy*dy <= bullet_radius*bullet_radius) {
+				bullets.splice(i, 1);
+				health -= 1;
+				health_label.textContent = `체력 ${health} / ${max_health}`;
+				show_player_hit();
+				if (health === 0) return;
+			} else if (bullet.x < -bullet_radius || bullet.x > canvas.width + bullet_radius
+				|| bullet.y < -bullet_radius || bullet.y > canvas.height + bullet_radius) {
+				bullets.splice(i, 1);
+			}
+		}
+	}
+
+	function dot(a, b) {
+		return a.x * b.x + a.y * b.y;
+	}
+
+	function projection_radius(axis, axes, half) {
+		return half * (Math.abs(dot(axis, axes[0])) + Math.abs(dot(axis, axes[1])));
+	}
+
+	function room_to_wall(body, extent, direction) {
+		const room_x = direction.x > 0 ? canvas.width - extent - body.x : body.x - extent;
+		const room_y = direction.y > 0 ? canvas.height - extent - body.y : body.y - extent;
+		return Math.max(0, Math.min(
+			direction.x === 0 ? Infinity : room_x / Math.abs(direction.x),
+			direction.y === 0 ? Infinity : room_y / Math.abs(direction.y)
+		));
+	}
+
+	function square_contact(a, b) {
+		const offset = {x:a.x-b.x, y:a.y-b.y};
+		let contact = null;
+		// Separating axis theorem for the two squares.
+		for (const axis of [...a.axes, ...b.axes]) {
+			const distance = dot(offset, axis);
+			const overlap = projection_radius(axis, a.axes, a.half)
+				+ projection_radius(axis, b.axes, b.half) - Math.abs(distance);
+			if (overlap <= 1e-8) return null;
+			if (!contact || overlap < contact.overlap) {
+				const sign = distance < 0 ? -1 : 1;
+				const normal = {x:axis.x*sign, y:axis.y*sign};
+				const a_room = room_to_wall(a, a.extent, normal);
+				const b_room = room_to_wall(b, b.extent, {x:-normal.x,y:-normal.y});
+				if (a_room + b_room >= overlap) {
+					contact = {normal, overlap, a_room, b_room};
+				}
+			}
+		}
+		return contact;
+	}
+
+	function separate_squares(a, b, {normal, overlap, a_room, b_room}) {
+		// Split the correction equally unless one body is blocked by a wall.
+		const a_shift = Math.min(a_room, Math.max(overlap / 2, overlap - b_room));
+		const b_shift = overlap - a_shift;
+		a.x += normal.x * a_shift;
+		a.y += normal.y * a_shift;
+		b.x -= normal.x * b_shift;
+		b.y -= normal.y * b_shift;
+	}
+
+	// Find the corner or face facing the obstacle. For a face, use the
+	// point nearest the mouse, or the face center for a wall.
+	function contact_offset(normal, axes, toward) {
+		const offset = {x:0,y:0};
+		for (const axis of axes) {
+			const alignment = dot(normal, axis);
+			const extent = Math.abs(alignment) > 1e-9
+				? -Math.sign(alignment) * dude_half
+				: Math.max(-dude_half, Math.min(dude_half, dot(toward, axis)));
+			offset.x += axis.x * extent;
+			offset.y += axis.y * extent;
+		}
+		return offset;
+	}
+
+	function apply_impact(dude, normal, offset, restitution, other = null, other_offset = null) {
+		const lever = offset.x * normal.y - offset.y * normal.x;
+		const other_lever = other_offset ? other_offset.x * normal.y - other_offset.y * normal.x : 0;
+		const other_speed = other ? other.vx * normal.x + other.vy * normal.y
+			+ (other_offset ? other.angular_velocity * other_lever : 0) : 0;
+		const other_inverse_mass = other_offset ? 1 : (other ? mouse_inverse_mass : 0);
+		const closing_speed = other_speed
+			- (dude.vx * normal.x + dude.vy * normal.y + dude.angular_velocity * lever);
+		if (closing_speed <= 0) return 0;
+
+		const impulse = (1 + restitution) * closing_speed
+			/ (1 + other_inverse_mass + (lever ** 2 + other_lever ** 2) / dude_inertia);
+		dude.vx += impulse * normal.x;
+		dude.vy += impulse * normal.y;
+		dude.angular_velocity += impulse * lever / dude_inertia;
+		if (other) {
+			other.vx -= impulse * other_inverse_mass * normal.x;
+			other.vy -= impulse * other_inverse_mass * normal.y;
+		}
+		if (other_offset) {
+			other.angular_velocity -= impulse * other_lever / dude_inertia;
+		}
+		if (closing_speed >= impact_effect_min_speed) {
+			dude.damage += impulse;
+			if (other_offset) other.damage += impulse;
+		}
+		return closing_speed;
+	}
+
+	function bounce_dude_off_walls(dude, axes, extent) {
+		const x = Math.max(extent, Math.min(dude.x, canvas.width - extent));
+		const y = Math.max(extent, Math.min(dude.y, canvas.height - extent));
+		const stationary = {x:0,y:0};
+		let impact = null;
+		if (x !== dude.x) {
+			const normal = {x:Math.sign(x-dude.x), y:0};
+			const offset = contact_offset(normal, axes, stationary);
+			const speed = apply_impact(dude, normal, offset, wall_restitution);
+			if (speed >= impact_effect_min_speed) {
+				impact = {x:normal.x > 0 ? 0 : canvas.width, y:y+offset.y, speed};
+			}
+			dude.x = x;
+		}
+		if (y !== dude.y) {
+			const normal = {x:0, y:Math.sign(y-dude.y)};
+			const offset = contact_offset(normal, axes, stationary);
+			const speed = apply_impact(dude, normal, offset, wall_restitution);
+			if (speed >= impact_effect_min_speed && (!impact || speed > impact.speed)) {
+				impact = {x:x+offset.x, y:normal.y > 0 ? 0 : canvas.height, speed};
+			}
+			dude.y = y;
+		}
+		return impact;
+	}
+
+	function stop_mouse_at_walls() {
+		const x = Math.max(mouse_half, Math.min(mouse.x, canvas.width - mouse_half));
+		const y = Math.max(mouse_half, Math.min(mouse.y, canvas.height - mouse_half));
+		const hit_x = (x === mouse_half && mouse.vx < 0)
+			|| (x === canvas.width - mouse_half && mouse.vx > 0);
+		const hit_y = (y === mouse_half && mouse.vy < 0)
+			|| (y === canvas.height - mouse_half && mouse.vy > 0);
+		const speed = Math.hypot(hit_x ? mouse.vx : 0, hit_y ? mouse.vy : 0);
+		if (hit_x) mouse.vx = 0;
+		if (hit_y) mouse.vy = 0;
+		mouse.x = x;
+		mouse.y = y;
+		if (speed < impact_effect_min_speed) return null;
+		return {
+			x: hit_x ? (x === mouse_half ? 0 : canvas.width) : x,
+			y: hit_y ? (y === mouse_half ? 0 : canvas.height) : y,
+			speed
+		};
+	}
+
+	function resolve_dude_pair(a, b, contact) {
+		const {normal} = contact;
+		const toward_b = {x:(b.x-a.x)/2, y:(b.y-a.y)/2};
+		const toward_a = {x:-toward_b.x, y:-toward_b.y};
+		const a_face = contact_offset(normal, a.axes, toward_b);
+		const b_face = contact_offset({x:-normal.x,y:-normal.y}, b.axes, toward_a);
+		const x = (a.x + a_face.x + b.x + b_face.x) / 2;
+		const y = (a.y + a_face.y + b.y + b_face.y) / 2;
+		const speed = apply_impact(a, normal, {x:x-a.x,y:y-a.y}, dude_restitution, b, {x:x-b.x,y:y-b.y});
+		separate_squares(a, b, contact);
+		a.collided = true;
+		b.collided = true;
+		return {x, y, speed};
+	}
+
+	function update_physics() {
+		let wall_impact = null;
+		const dude_wall_impacts = new Map();
+		const pair_impacts = new Map();
+		for (const dude of dudes) {
+			dude.collided = false;
+			dude.impact = null;
+		}
+		for (let progress = 0; progress < 1;) {
+			const ax = (mouse_target.x - mouse.x) * mouse_spring - mouse.vx * mouse_damping;
+			const ay = (mouse_target.y - mouse.y) * mouse_spring - mouse.vy * mouse_damping;
+			let fastest_dude = 0;
+			for (const dude of dudes) {
+				if (dude.damage >= dude_damage_limit) continue;
+				const speed = Math.hypot(dude.vx, dude.vy) + Math.abs(dude.angular_velocity) * dude_radius;
+				fastest_dude = Math.max(fastest_dude, speed);
+			}
+			const mouse_speed = Math.hypot(mouse.vx, mouse.vy) + max_physics_step * Math.hypot(ax, ay);
+			const travel = fastest_dude + Math.max(mouse_speed, fastest_dude);
+			const step = Math.min(1 - progress, max_physics_step, 5 / Math.max(5, travel));
+			progress += step;
+			mouse.vx += ax * step;
+			mouse.vy += ay * step;
+			mouse.x += mouse.vx * step;
+			mouse.y += mouse.vy * step;
+			const impact = stop_mouse_at_walls();
+			if (impact && (!wall_impact || impact.speed > wall_impact.speed)) wall_impact = impact;
+
+			for (const dude of dudes) {
+				if (dude.damage >= dude_damage_limit) continue;
+				dude.x += dude.vx * step;
+				dude.y += dude.vy * step;
+				dude.angle += dude.angular_velocity * step;
+				const cos = Math.cos(dude.angle);
+				const sin = Math.sin(dude.angle);
+				dude.axes = [{x:cos,y:sin}, {x:-sin,y:cos}];
+				dude.extent = dude_half * (Math.abs(cos) + Math.abs(sin));
+				const impact = bounce_dude_off_walls(dude, dude.axes, dude.extent);
+				if (impact) {
+					const previous = dude_wall_impacts.get(dude);
+					if (!previous || impact.speed > previous.speed) dude_wall_impacts.set(dude, impact);
+				}
+			}
+
+			// A correction can push a body into another, so revisit nearby contacts.
+			for (let pass = 0; pass < 4; ++pass) {
+				let resolved_contact = false;
+				for (let i = 0; i < dudes.length; ++i) {
+					const dude = dudes[i];
+					if (dude.damage >= dude_damage_limit) continue;
+					const contact = square_contact(dude, mouse);
+					if (contact) {
+						const {normal} = contact;
+						const toward_mouse = {x:mouse.x-dude.x, y:mouse.y-dude.y};
+						const offset = contact_offset(normal, dude.axes, toward_mouse);
+						const speed = apply_impact(dude, normal, offset, 0, mouse);
+						if (speed >= impact_effect_min_speed && (!dude.impact || speed > dude.impact.speed)) {
+							dude.impact = {x:dude.x+offset.x, y:dude.y+offset.y, speed};
+						}
+						separate_squares(dude, mouse, contact);
+						dude.collided = true;
+						resolved_contact = true;
+					}
+					for (let j = i + 1; j < dudes.length; ++j) {
+						if (dude.damage >= dude_damage_limit) break;
+						const other = dudes[j];
+						if (other.damage >= dude_damage_limit) continue;
+						const contact = square_contact(dude, other);
+						if (!contact) continue;
+						const impact = resolve_dude_pair(dude, other, contact);
+						resolved_contact = true;
+						if (impact.speed >= impact_effect_min_speed
+							&& dude.damage < dude_damage_limit && other.damage < dude_damage_limit) {
+							const key = i * dudes.length + j;
+							const previous = pair_impacts.get(key);
+							if (!previous || impact.speed > previous.speed) pair_impacts.set(key, impact);
+						}
+					}
+				}
+				if (!resolved_contact) break;
+			}
+			move_bullets(step);
+			if (health === 0) break;
+		}
+		const destroyed = [];
+		for (let i = dudes.length - 1; i >= 0; --i) {
+			const dude = dudes[i];
+			if (dude.damage >= dude_damage_limit) {
+				destroyed.push(dude);
+				dudes.splice(i, 1);
+			}
+		}
+		return {wall_impact, dude_wall_impacts, pair_impacts, destroyed};
+	}
+
+	let shake = 0;
+
+	function add_impact_effect({x, y, speed}, color) {
+		shake += speed/5;
+		add_debris(x, y, color, Math.ceil(speed / 2));
+	}
+
+	function add_debris(x, y, color, count) {
+		for (let i = 0; i < count; ++i) {
+			debrises.push({x,y,color,vx:Math.random()*50-25,vy:Math.random()*40-20,life:Math.random()*120});
+		}
+	}
+
+	let last = 0;
+	function loop(tick) {
+		if (tick-last >= 1000/60) {
+			ctx.clearRect(0,0,canvas.width,canvas.height);
+
+			const {wall_impact, dude_wall_impacts, pair_impacts, destroyed} = update_physics();
+			if (destroyed.length) {
+				score += destroyed.length;
+				score_label.textContent = `점수 ${score}`;
+			}
+			if (health > 0) shoot_bullets(tick);
+			if (wall_impact) add_impact_effect(wall_impact, '#ffffff');
+			for (const impact of dude_wall_impacts.values()) add_impact_effect(impact, '#ffffff');
+			for (const impact of pair_impacts.values()) add_impact_effect(impact, '#00ff00');
+			for (const dude of destroyed) {
+				shake += 100;
+				add_debris(dude.x, dude.y, '#00ff00', 100);
+			}
+			for (const dude of dudes) {
+				if (dude.impact) add_impact_effect(dude.impact, '#00ff00');
+			}
+
+			if (shake > 1) {
+				canvas.style.top = `${Math.random()*shake-shake/2}px`;
+				canvas.style.left = `${Math.random()*shake-shake/2}px`;
+				shake /= 2;
+			} else {
+				canvas.style.top = '0px';
+				canvas.style.left = '0px';
+			}
+
+			for (let i = debrises.length-1; i > -1; --i) {
+				const debris = debrises[i];
+				ctx.fillStyle = debris.color;
+				ctx.fillRect(debris.x-5,debris.y-5,10,10);
+				debris.vy += 1;
+				debris.x += debris.vx;
+				debris.y += debris.vy;
+				debris.life -= 1;
+				if (debris.life < 1) {
+					const tmp = debrises[debrises.length-1];
+					debrises[debrises.length-1] = debrises[i];
+					debrises[i] = tmp;
+					debrises.pop();
+				}
+			}
+
+			for (const dude of dudes) {
+				const brightness = Math.round(255 - 215 * dude.damage / dude_damage_limit);
+				ctx.fillStyle = dude.collided ? `rgb(${brightness}, 0, 0)` : `rgb(0, ${brightness}, 0)`;
+				ctx.save();
+				ctx.translate(dude.x, dude.y);
+				ctx.rotate(dude.angle);
+				ctx.fillRect(-dude_half, -dude_half, 2*dude_half, 2*dude_half);
+				ctx.restore();
+			}
+
+			ctx.fillStyle = '#ffcf66';
+			for (const bullet of bullets) {
+				ctx.beginPath();
+				ctx.arc(bullet.x, bullet.y, bullet_radius, 0, Math.PI * 2);
+				ctx.fill();
+			}
+
+			ctx.fillStyle = '#ff0000';
+			ctx.fillRect(mouse.x-mouse_half, mouse.y-mouse_half, 2*mouse_half, 2*mouse_half);
+
+			last = tick;
+		}
+		if (health > 0) requestAnimationFrame(loop);
+		else {
+			clearInterval(spawn_timer);
+			game_over.hidden = false;
+			restart_button.focus();
+		}
+	}
+	requestAnimationFrame(loop);
+</script>
