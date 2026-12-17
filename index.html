@@ -129,7 +129,7 @@
 	let spawn_speed = 1;
 	let spawn_timer;
 	const spawn_dude = ()=>{
-		dudes.push(create_dude({x:Math.random()*512,y:Math.random()*512}));
+		dudes.push(create_dude({x:Math.random()*512,y:Math.random()*512,vx:Math.random()*10-5,vy:Math.random()*10-5,angular_velocity:Math.random()*0.1-0.05}));
 		clearInterval(spawn_timer);
 		spawn_timer = setInterval(spawn_dude, 3000/spawn_speed);
 		console.log(3000/spawn_speed);
@@ -422,7 +422,7 @@
 
 	function add_impact_effect({x, y, speed}, color) {
 		shake += speed/5;
-		add_debris(x, y, color, Math.ceil(speed / 2));
+		add_debris(x, y, color, Math.ceil(speed / 10));
 	}
 
 	function add_debris(x, y, color, count) {
