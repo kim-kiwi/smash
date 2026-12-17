@@ -132,7 +132,8 @@
 		dudes.push(create_dude({x:Math.random()*512,y:Math.random()*512}));
 		clearInterval(spawn_timer);
 		spawn_timer = setInterval(spawn_dude, 3000/spawn_speed);
-		spawn_speed += 0.01;
+		console.log(3000/spawn_speed);
+		spawn_speed += 0.05;
 	};
 	spawn_dude();
 
