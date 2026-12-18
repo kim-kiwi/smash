@@ -10,6 +10,7 @@
 		position: relative;
 		display: block;
 	}
+	canvas.grabbing { cursor: grabbing; }
 	div {
 		display: flex;
 		width: 100vw;
@@ -57,6 +58,7 @@
 </div>
 <script>
 	const canvas = document.getElementById("canv");
+	const game = canvas.parentElement;
 	const ctx = canvas.getContext("2d");
 	const score_label = document.getElementById("score");
 	const health_label = document.getElementById("health");
@@ -87,27 +89,72 @@
 
 	const mouse_half = 5;
 	const canvas_axes = [{x:1,y:0}, {x:0,y:1}];
-	const mouse = {x:mouse_half,y:mouse_half,vx:0,vy:0,half:mouse_half,extent:mouse_half,axes:canvas_axes};
+	const mouse = {x:mouse_half,y:mouse_half,vx:0,vy:0};
 	const mouse_target = {x:mouse.x,y:mouse.y};
 	const mouse_spring = 8;
 	const mouse_damping = 3.6;
 	const max_physics_step = 0.125;
 	const impact_effect_min_speed = 8;
-	const mouse_inverse_mass = 1;
-	document.onmousemove = (e) => {
-		const rect = canvas.getBoundingClientRect();
+	const grab_reach = 24;
+	let grab = null;
+
+	function move_mouse_target(e) {
+		const rect = game.getBoundingClientRect();
 		mouse_target.x = Math.max(mouse_half, Math.min(e.clientX-rect.left, canvas.width-mouse_half));
 		mouse_target.y = Math.max(mouse_half, Math.min(e.clientY-rect.top, canvas.height-mouse_half));
-	};
+	}
 
-	// canvas.addEventListener('click', () => {
-	// 	canvas.requestPointerLock?.();
-	// });
+	document.addEventListener("pointermove", (e) => {
+		if (e.pointerType !== "mouse") return;
+		move_mouse_target(e);
+		if (grab?.pointer === e.pointerId && !(e.buttons & 1)) release_grab();
+	});
+
+	canvas.addEventListener("pointerdown", (e) => {
+		if (e.button !== 0 || e.pointerType !== "mouse" || grab || health === 0) return;
+		const rect = canvas.getBoundingClientRect();
+		const x = e.clientX - rect.left;
+		const y = e.clientY - rect.top;
+		let picked = null;
+		let best_distance = Infinity;
+		for (let i = dudes.length - 1; i >= 0; --i) {
+			const dude = dudes[i];
+			const offset = {x:x-dude.x,y:y-dude.y};
+			const outside_x = Math.max(0, Math.abs(dot(offset, dude.axes[0])) - dude.half);
+			const outside_y = Math.max(0, Math.abs(dot(offset, dude.axes[1])) - dude.half);
+			const distance = Math.hypot(outside_x, outside_y);
+			if (distance > grab_reach || distance >= best_distance) continue;
+			picked = dude;
+			best_distance = distance;
+		}
+		if (!picked) return;
+		move_mouse_target(e);
+		grab = {dude:picked,pointer:e.pointerId,x:picked.x-mouse_target.x,y:picked.y-mouse_target.y};
+		canvas.setPointerCapture(e.pointerId);
+		canvas.classList.add("grabbing");
+	});
+
+	function release_grab() {
+		if (!grab) return;
+		const {pointer} = grab;
+		// Keep the velocity accumulated while dragging.
+		grab = null;
+		canvas.classList.remove("grabbing");
+		if (canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
+	}
+
+	for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+		canvas.addEventListener(name, (e) => {
+			if (grab?.pointer === e.pointerId) release_grab();
+		});
+	}
+	window.addEventListener("blur", release_grab);
 
 	const debrises = [];
 	const bullets = [];
 	const bullet_radius = 4;
 	const bullet_speed = 5;
+	const bullet_trail_frames = 12;
 
 	const dude_half = 25;
 	const dude_radius = Math.SQRT2 * dude_half;
@@ -121,8 +168,8 @@
 	function create_dude({x, y, vx = 0, vy = 0, angle = 0, angular_velocity = 0}) {
 		return {
 			x,y,vx,vy,angle,angular_velocity,
-			half:dude_half,axes:canvas_axes,extent:dude_half,damage:0,collided:false,impact:null,
-			next_shot:performance.now()
+			half:dude_half,axes:canvas_axes,extent:dude_half,damage:0,collided:false,
+			next_shot:performance.now()+500
 		};
 	}
 
@@ -139,12 +186,12 @@
 
 	function shoot_bullets(tick) {
 		for (const dude of dudes) {
-			if (tick < dude.next_shot) continue;
+			if (dude === grab?.dude || tick < dude.next_shot) continue;
 			const dx = mouse.x - dude.x;
 			const dy = mouse.y - dude.y;
 			const distance = Math.hypot(dx, dy);
 			if (distance === 0) continue;
-			bullets.push({x:dude.x,y:dude.y,vx:dx/distance*bullet_speed,vy:dy/distance*bullet_speed});
+			bullets.push({x:dude.x,y:dude.y,vx:dx/distance*bullet_speed,vy:dy/distance*bullet_speed,age:0});
 			dude.next_shot = tick + 2100;
 		}
 	}
@@ -154,6 +201,7 @@
 			const bullet = bullets[i];
 			bullet.x += bullet.vx * step;
 			bullet.y += bullet.vy * step;
+			bullet.age += step;
 			const dx = Math.max(Math.abs(bullet.x - mouse.x) - mouse_half, 0);
 			const dy = Math.max(Math.abs(bullet.y - mouse.y) - mouse_half, 0);
 			if (dx*dx + dy*dy <= bullet_radius*bullet_radius) {
@@ -237,8 +285,8 @@
 		const lever = offset.x * normal.y - offset.y * normal.x;
 		const other_lever = other_offset ? other_offset.x * normal.y - other_offset.y * normal.x : 0;
 		const other_speed = other ? other.vx * normal.x + other.vy * normal.y
-			+ (other_offset ? other.angular_velocity * other_lever : 0) : 0;
-		const other_inverse_mass = other_offset ? 1 : (other ? mouse_inverse_mass : 0);
+			+ other.angular_velocity * other_lever : 0;
+		const other_inverse_mass = other ? 1 : 0;
 		const closing_speed = other_speed
 			- (dude.vx * normal.x + dude.vy * normal.y + dude.angular_velocity * lever);
 		if (closing_speed <= 0) return 0;
@@ -249,15 +297,13 @@
 		dude.vy += impulse * normal.y;
 		dude.angular_velocity += impulse * lever / dude_inertia;
 		if (other) {
-			other.vx -= impulse * other_inverse_mass * normal.x;
-			other.vy -= impulse * other_inverse_mass * normal.y;
-		}
-		if (other_offset) {
+			other.vx -= impulse * normal.x;
+			other.vy -= impulse * normal.y;
 			other.angular_velocity -= impulse * other_lever / dude_inertia;
 		}
 		if (closing_speed >= impact_effect_min_speed) {
 			dude.damage += impulse;
-			if (other_offset) other.damage += impulse;
+			if (other) other.damage += impulse;
 		}
 		return closing_speed;
 	}
@@ -329,16 +375,25 @@
 		const pair_impacts = new Map();
 		for (const dude of dudes) {
 			dude.collided = false;
-			dude.impact = null;
 		}
 		for (let progress = 0; progress < 1;) {
 			const ax = (mouse_target.x - mouse.x) * mouse_spring - mouse.vx * mouse_damping;
 			const ay = (mouse_target.y - mouse.y) * mouse_spring - mouse.vy * mouse_damping;
+			const held = grab?.dude;
+			let grab_ax = 0;
+			let grab_ay = 0;
+			if (held) {
+				const x = Math.max(held.extent, Math.min(mouse_target.x + grab.x, canvas.width - held.extent));
+				const y = Math.max(held.extent, Math.min(mouse_target.y + grab.y, canvas.height - held.extent));
+				grab_ax = (x - held.x) * mouse_spring - held.vx * mouse_damping;
+				grab_ay = (y - held.y) * mouse_spring - held.vy * mouse_damping;
+			}
 			let fastest_dude = 0;
 			for (const dude of dudes) {
 				if (dude.damage >= dude_damage_limit) continue;
 				const speed = Math.hypot(dude.vx, dude.vy) + Math.abs(dude.angular_velocity) * dude_radius;
-				fastest_dude = Math.max(fastest_dude, speed);
+				const extra_speed = dude === held ? max_physics_step * Math.hypot(grab_ax, grab_ay) : 0;
+				fastest_dude = Math.max(fastest_dude, speed + extra_speed);
 			}
 			const mouse_speed = Math.hypot(mouse.vx, mouse.vy) + max_physics_step * Math.hypot(ax, ay);
 			const travel = fastest_dude + Math.max(mouse_speed, fastest_dude);
@@ -353,6 +408,10 @@
 
 			for (const dude of dudes) {
 				if (dude.damage >= dude_damage_limit) continue;
+				if (dude === held) {
+					dude.vx += grab_ax * step;
+					dude.vy += grab_ay * step;
+				}
 				dude.x += dude.vx * step;
 				dude.y += dude.vy * step;
 				dude.angle += dude.angular_velocity * step;
@@ -373,19 +432,6 @@
 				for (let i = 0; i < dudes.length; ++i) {
 					const dude = dudes[i];
 					if (dude.damage >= dude_damage_limit) continue;
-					const contact = square_contact(dude, mouse);
-					if (contact) {
-						const {normal} = contact;
-						const toward_mouse = {x:mouse.x-dude.x, y:mouse.y-dude.y};
-						const offset = contact_offset(normal, dude.axes, toward_mouse);
-						const speed = apply_impact(dude, normal, offset, 0, mouse);
-						if (speed >= impact_effect_min_speed && (!dude.impact || speed > dude.impact.speed)) {
-							dude.impact = {x:dude.x+offset.x, y:dude.y+offset.y, speed};
-						}
-						separate_squares(dude, mouse, contact);
-						dude.collided = true;
-						resolved_contact = true;
-					}
 					for (let j = i + 1; j < dudes.length; ++j) {
 						if (dude.damage >= dude_damage_limit) break;
 						const other = dudes[j];
@@ -411,6 +457,7 @@
 		for (let i = dudes.length - 1; i >= 0; --i) {
 			const dude = dudes[i];
 			if (dude.damage >= dude_damage_limit) {
+				if (dude === grab?.dude) release_grab();
 				destroyed.push(dude);
 				dudes.splice(i, 1);
 			}
@@ -449,9 +496,6 @@
 				shake += 100;
 				add_debris(dude.x, dude.y, '#00ff00', 100);
 			}
-			for (const dude of dudes) {
-				if (dude.impact) add_impact_effect(dude.impact, '#00ff00');
-			}
 
 			if (shake > 1) {
 				canvas.style.top = `${Math.random()*shake-shake/2}px`;
@@ -485,15 +529,37 @@
 				ctx.translate(dude.x, dude.y);
 				ctx.rotate(dude.angle);
 				ctx.fillRect(-dude_half, -dude_half, 2*dude_half, 2*dude_half);
+				if (dude === grab?.dude) {
+					ctx.strokeStyle = "#8fffe5";
+					ctx.lineWidth = 2;
+					ctx.strokeRect(-dude_half, -dude_half, 2*dude_half, 2*dude_half);
+				}
 				ctx.restore();
 			}
 
-			ctx.fillStyle = '#ffcf66';
+			ctx.save();
+			ctx.lineWidth = 4;
+			ctx.lineCap = "round";
+			ctx.fillStyle = '#ffff00';
 			for (const bullet of bullets) {
+				const trail = Math.min(bullet.age, bullet_trail_frames);
+				if (trail > 0) {
+					const tail_x = bullet.x - bullet.vx * trail;
+					const tail_y = bullet.y - bullet.vy * trail;
+					const fade = ctx.createLinearGradient(tail_x, tail_y, bullet.x, bullet.y);
+					fade.addColorStop(0, "#ffcf6600");
+					fade.addColorStop(1, "#ffcf66cc");
+					ctx.strokeStyle = fade;
+					ctx.beginPath();
+					ctx.moveTo(tail_x, tail_y);
+					ctx.lineTo(bullet.x, bullet.y);
+					ctx.stroke();
+				}
 				ctx.beginPath();
 				ctx.arc(bullet.x, bullet.y, bullet_radius, 0, Math.PI * 2);
 				ctx.fill();
 			}
+			ctx.restore();
 
 			ctx.fillStyle = '#ff0000';
 			ctx.fillRect(mouse.x-mouse_half, mouse.y-mouse_half, 2*mouse_half, 2*mouse_half);
@@ -503,6 +569,7 @@
 		if (health > 0) requestAnimationFrame(loop);
 		else {
 			clearInterval(spawn_timer);
+			release_grab();
 			game_over.hidden = false;
 			restart_button.focus();
 		}
